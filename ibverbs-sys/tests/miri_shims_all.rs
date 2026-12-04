@@ -64,6 +64,17 @@ extern "C" fn fake_query_device_ex(
     CALLS.set(CALLS.get() + 1);
     0
 }
+extern "C" fn fake_create_flow(
+    _: *mut ffi::ibv_qp,
+    _: *mut ffi::ibv_flow_attr,
+) -> *mut ffi::ibv_flow {
+    CALLS.set(CALLS.get() + 1);
+    std::ptr::dangling_mut()
+}
+extern "C" fn fake_destroy_flow(_: *mut ffi::ibv_flow) -> c_int {
+    CALLS.set(CALLS.get() + 1);
+    0
+}
 
 /// A runtime `verbs_context` with `slots` 8-byte slots before `sz`, every op the shims use placed
 /// where that runtime has it (ops are prepended, so the distance from an op to `context` is the
@@ -108,6 +119,14 @@ fn runtime_context(slots: usize) -> (Vec<*mut c_void>, *mut ffi::ibv_context) {
         offset_of!(ffi::verbs_context, query_device_ex),
         fake_query_device_ex as *mut c_void,
     );
+    put(
+        offset_of!(ffi::verbs_context, ibv_create_flow),
+        fake_create_flow as *mut c_void,
+    );
+    put(
+        offset_of!(ffi::verbs_context, ibv_destroy_flow),
+        fake_destroy_flow as *mut c_void,
+    );
     let ctx = unsafe { mem.as_mut_ptr().add(slots + 1) } as *mut ffi::ibv_context;
     unsafe { (*ctx).abi_compat = std::ptr::without_provenance_mut(usize::MAX) };
     (mem, ctx)
@@ -131,7 +150,7 @@ fn dispatch_all(slots: usize) -> usize {
                 0
             );
         }
-        // These four have no fallback through another libibverbs symbol, so they also run where
+        // These six have no fallback through another libibverbs symbol, so they also run where
         // the runtime predates the op, and must then decline without reading behind `sz`.
         let mut cq_attr = ffi::ibv_cq_init_attr_ex::default();
         let cq = ffi::ibv_create_cq_ex(ctx, &mut cq_attr);
@@ -167,6 +186,25 @@ fn dispatch_all(slots: usize) -> usize {
             rc == 0,
             has(offset_of!(ffi::verbs_context, query_rt_values))
         );
+        let mut qp = ffi::ibv_qp {
+            context: ctx,
+            ..Default::default()
+        };
+        let mut flow_attr = ffi::ibv_flow_attr::default();
+        let flow = ffi::ibv_create_flow(&mut qp, &mut flow_attr);
+        assert_eq!(
+            flow.is_null(),
+            !has(offset_of!(ffi::verbs_context, ibv_create_flow))
+        );
+        let mut flow = ffi::ibv_flow {
+            context: ctx,
+            ..Default::default()
+        };
+        let rc = ffi::ibv_destroy_flow(&mut flow);
+        assert_eq!(
+            rc == 0,
+            has(offset_of!(ffi::verbs_context, ibv_destroy_flow))
+        );
     }
     CALLS.get()
 }
@@ -175,9 +213,9 @@ fn dispatch_all(slots: usize) -> usize {
 fn every_shim_on_every_runtime_layout() {
     let vendored = offset_of!(ffi::verbs_context, sz) / 8;
     assert_eq!(vendored, 45, "vendored rdma-core v65");
-    // v65, v62/v63, v59..v61, v39..v58: all six ops present.
+    // v65, v62/v63, v59..v61, v39..v58: all eight ops present.
     for slots in [45, 43, 42, 39] {
-        assert_eq!(dispatch_all(slots), 6, "{slots} slots");
+        assert_eq!(dispatch_all(slots), 8, "{slots} slots");
     }
 }
 

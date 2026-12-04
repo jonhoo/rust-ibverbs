@@ -5,10 +5,10 @@
 include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
 
 // `___ibv_query_port`, `ibv_create_cq_ex`, `ibv_create_qp_ex`, `ibv_advise_mr`,
-// `ibv_query_rt_values_ex`, and `ibv_query_device_ex` are `static inline` in verbs.h: they reach
-// the provider through the op table embedded in `verbs_context`, so there is no exported symbol
-// for bindgen to bind. The functions below reimplement that dispatch (`verbs_get_ctx_op`'s
-// availability check and op lookup).
+// `ibv_query_rt_values_ex`, `ibv_query_device_ex`, `ibv_create_flow`, and `ibv_destroy_flow` are
+// `static inline` in verbs.h: they reach the provider through the op table embedded in
+// `verbs_context`, so there is no exported symbol for bindgen to bind. The functions below
+// reimplement that dispatch (`verbs_get_ctx_op`'s availability check and op lookup).
 
 /// The provider's implementation of the extended op `$op` on `$context`, or `None` when the
 /// context is not an extended one, the provider leaves the op out, or its `verbs_context`
@@ -279,6 +279,47 @@ pub unsafe fn ibv_query_device_ex(
         // Legacy fallback: zero the whole struct, then fill only the base attributes.
         ::std::ptr::write_bytes(attr, 0, 1);
         ibv_query_device(context, &mut (*attr).orig_attr)
+    }
+}
+
+/// Attach a flow steering rule to a queue pair (`ibv_create_flow`).
+///
+/// Returns null with `errno` set to `EOPNOTSUPP` if the provider does not implement the verb
+/// (matching the C inline).
+///
+/// # Safety
+///
+/// `qp` must be a valid queue pair, and `flow` must point to an `ibv_flow_attr` followed by the
+/// `num_of_specs` flow specifications it announces, each as long as its `size` says.
+#[inline]
+pub unsafe fn ibv_create_flow(qp: *mut ibv_qp, flow: *mut ibv_flow_attr) -> *mut ibv_flow {
+    unsafe {
+        match verbs_get_ctx_op!((*qp).context, ibv_create_flow) {
+            Some(create_flow) => create_flow(qp, flow),
+            None => {
+                set_errno(EOPNOTSUPP);
+                ::std::ptr::null_mut()
+            }
+        }
+    }
+}
+
+/// Destroy a flow steering rule (`ibv_destroy_flow`).
+///
+/// Returns `EOPNOTSUPP` if the provider does not implement the verb (matching the C inline).
+///
+/// # Safety
+///
+/// `flow_id` must be a flow that `ibv_create_flow` returned and that has not been destroyed.
+#[inline]
+pub unsafe fn ibv_destroy_flow(flow_id: *mut ibv_flow) -> ::std::os::raw::c_int {
+    unsafe {
+        match verbs_get_ctx_op!((*flow_id).context, ibv_destroy_flow) {
+            Some(destroy_flow) => destroy_flow(flow_id),
+            // The provider does not implement destroy_flow; mirror the C inline's
+            // `return EOPNOTSUPP`.
+            None => EOPNOTSUPP,
+        }
     }
 }
 
