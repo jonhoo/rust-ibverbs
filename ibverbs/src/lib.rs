@@ -67,10 +67,11 @@
 //!
 //! Runnable programs live in the [`examples/` directory][examples] — a loopback transfer, an
 //! event-driven loop over a shared completion channel, an `ibv_devinfo`-style device dump,
-//! doorbell batching, the `rdmacm` connection manager, and EFA SRD queue pairs. You can run all
-//! of them except the EFA example (and this crate's test suite) without RDMA hardware on any
-//! modern Linux kernel using [SoftRoCE][soft]: `rdma link add rxe0 type rxe netdev <netdev>`,
-//! with SoftRoCE's provider library from rdma-core 63.1 or newer (see the README).
+//! doorbell batching, the `rdmacm` connection manager, EFA SRD queue pairs, and raw Ethernet
+//! frames. You can run all of them except the EFA and raw packet examples (and this crate's test
+//! suite) without RDMA hardware on any modern Linux kernel using [SoftRoCE][soft]:
+//! `rdma link add rxe0 type rxe netdev <netdev>`, with SoftRoCE's provider library from rdma-core
+//! 63.1 or newer (see the README).
 //!
 //! You do not have to poll: completion channels ([`Context::create_comp_channel`]) deliver
 //! completion notifications on a file descriptor to block on ([`CompletionChannel::wait_event`]) or hand
@@ -126,11 +127,12 @@
 //! The queue-pair family is typed by its transport, one of the markers in [`transport`] (see
 //! [`transport::Transport`]): [`transport::Rc`] supports sends, RDMA read/write, and atomics;
 //! [`transport::Uc`] sends and RDMA writes; [`transport::Ud`] (and, behind the `efa` feature,
-//! `transport::Srd`) datagram sends addressed through an [`AddressHandle`]. Transport-specific
-//! operations only exist on the matching types, so using one on the wrong transport is a compile
-//! error. The queue-pair types without a marker (raw packet, XRC, and driver-specific types other
-//! than EFA's SRD) are not usable through the portable wrapper anyway; if that changes, they will
-//! get their own markers.
+//! `transport::Srd`) datagram sends addressed through an [`AddressHandle`]; and
+//! [`transport::RawPacket`] whole Ethernet frames, of which it receives the ones its flow rules
+//! match ([`FlowRule`]). Transport-specific operations only exist on the matching types, so using
+//! one on the wrong transport is a compile error. The queue-pair types without a marker (XRC, and
+//! driver-specific types other than EFA's SRD) are not usable through the portable wrapper
+//! anyway; if that changes, they will get their own markers.
 //!
 //! # Thread safety
 //!
@@ -386,6 +388,7 @@ mod completion;
 mod context;
 mod device;
 mod error;
+mod flow;
 mod mr;
 mod pd;
 mod qp;
@@ -405,6 +408,7 @@ pub use completion::*;
 pub use context::*;
 pub use device::*;
 pub use error::*;
+pub use flow::*;
 pub use mr::*;
 pub use pd::*;
 pub use qp::*;

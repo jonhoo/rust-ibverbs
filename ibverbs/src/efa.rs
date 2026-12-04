@@ -13,7 +13,7 @@ use crate::context::Context;
 use crate::error::{Error, Result, nonnull};
 use crate::mr::{LocalMemorySlice, RemoteMemorySlice};
 use crate::qp::{Payload, PreparedQueuePair, QueuePairBuilder, SendOp, SendOps};
-use crate::transport::{Datagram, Transport, sealed};
+use crate::transport::{Datagram, Messaging, Transport, sealed};
 
 #[cfg(doc)]
 use crate::{ProtectionDomain, QueuePair, WcFields, WorkCompletion};
@@ -132,6 +132,7 @@ impl sealed::Sealed for Srd {
     }
 }
 impl Transport for Srd {}
+impl Messaging for Srd {}
 impl Datagram for Srd {}
 
 /// The EFA-specific limits and capabilities of a device, as returned by

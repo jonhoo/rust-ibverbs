@@ -12,12 +12,13 @@ mod common;
 use std::time::{Duration, Instant};
 
 use common::{mr, open_test_device, poll_until, test_device};
-use ibverbs::transport::{Connected, Rc, Uc, Ud};
+use ibverbs::transport::{Connected, RawPacket, Rc, Uc, Ud};
 use ibverbs::{
-    AccessFlags, AddressHandleAttribute, CompletionQueue, Context, Error, Grh, InlineSlice,
-    LinkLayer, MrAdvice, MrAdviseFlags, Payload, PortState, ProtectionDomain, QueuePair,
-    QueuePairAttribute, QueuePairAttributeMask, QueuePairBuilder, QueuePairEndpoint,
-    QueuePairState, RecvRequest, RnrTimer, SendOps, SendRequest, TransportType, WcFields,
+    AccessFlags, AddressHandleAttribute, CompletionQueue, Context, Error, EthMatch, FlowRule, Grh,
+    InlineSlice, Ipv4Match, LinkLayer, MrAdvice, MrAdviseFlags, Payload, PortMatch, PortState,
+    ProtectionDomain, QueuePair, QueuePairAttribute, QueuePairAttributeMask, QueuePairBuilder,
+    QueuePairEndpoint, QueuePairState, RecvRequest, RnrTimer, SendOps, SendRequest, TransportType,
+    WcFields,
 };
 
 /// A queue pair connected to itself, with the resources it uses.
@@ -3314,4 +3315,68 @@ fn bring_up_hooks_post_the_first_receives() {
     batch.submit().expect("UD send failed");
     assert_eq!(completed(2), [3, 4]);
     assert_eq!(&recv.bytes_mut()[40..40 + payload.len()], payload);
+}
+
+/// A raw packet queue pair comes up without a peer, takes flow rules and gives them back, and
+/// sends a frame. Soft-RoCE has no raw packet queue pairs and says so; on a device that has
+/// them, the test needs `CAP_NET_RAW` (run it as root).
+#[test]
+#[ignore = "requires an RDMA device; run with `cargo test -- --ignored`"]
+fn raw_packet_queue_pair() {
+    // A locally administered address that names no station, and the EtherType for local
+    // experiments: the rules take no traffic from the host, and the frame goes nowhere.
+    const NOBODY: [u8; 6] = [0x02, 0, 0, 0, 0, 0x01];
+    const ETHER_TYPE: u16 = 0x88b5;
+
+    let ctx = open_test_device();
+    let cq = ctx.create_cq(16).build().expect("failed to create CQ");
+    let pd = ctx
+        .alloc_pd()
+        .expect("failed to allocate protection domain");
+    let built = pd.create_qp::<RawPacket>(&cq, &cq, 1).build();
+    if let Err(Error::CreateQueuePair(e)) = &built {
+        assert_ne!(
+            e.raw_os_error(),
+            Some(nix::libc::EPERM),
+            "a raw packet queue pair needs CAP_NET_RAW: run this test as root"
+        );
+    }
+    let Some(prepared) = optional_feature(&ctx, "a raw packet queue pair", built) else {
+        return;
+    };
+    let mut qp = prepared
+        .activate()
+        .expect("failed to activate the raw packet QP");
+
+    // Rules are detached by their handle, and the ones left over with the queue pair.
+    let mut by_type = FlowRule::new();
+    by_type.eth(EthMatch::new().dst_mac(NOBODY).ether_type(ETHER_TYPE));
+    let first = qp
+        .attach_flow(&by_type)
+        .expect("failed to attach a flow rule");
+    let mut by_port = FlowRule::new();
+    by_port
+        .set_priority(1)
+        .eth(EthMatch::new().dst_mac(NOBODY))
+        .ipv4(Ipv4Match::new().dst(std::net::Ipv4Addr::new(192, 0, 2, 1)))
+        .udp(PortMatch::new().dst(4000));
+    let second = qp
+        .attach_flow(&by_port)
+        .expect("failed to attach a second flow rule");
+    assert_ne!(first, second);
+    qp.detach_flow(first).expect("failed to detach a flow rule");
+
+    // A frame is sent as posted, from its destination address on.
+    let mut frame = mr(&pd, 60);
+    let bytes = frame.bytes_mut();
+    bytes[..6].copy_from_slice(&NOBODY);
+    bytes[6..12].copy_from_slice(&NOBODY);
+    bytes[12..14].copy_from_slice(&ETHER_TYPE.to_be_bytes());
+    let mut batch = unsafe { qp.start_send() };
+    batch.op().signaled().send(1, &[frame.slice(..)]);
+    batch.submit().expect("failed to send a frame");
+    assert!(
+        poll_until(&cq, |wc| wc.wr_id() == 1),
+        "missing send completion"
+    );
 }

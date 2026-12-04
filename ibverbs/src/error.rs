@@ -180,6 +180,14 @@ pub enum Error {
     #[error("failed to query queue pair attributes")]
     QueryQueuePair(#[source] io::Error),
 
+    /// Attaching a flow rule to a queue pair failed (`ibv_create_flow`).
+    #[error("failed to attach a flow rule")]
+    AttachFlow(#[source] io::Error),
+
+    /// Detaching a flow rule from its queue pair failed (`ibv_destroy_flow`).
+    #[error("failed to detach a flow rule")]
+    DetachFlow(#[source] io::Error),
+
     /// Creating an address handle failed (`ibv_create_ah`).
     #[error("failed to create an address handle")]
     CreateAddressHandle(#[source] io::Error),
@@ -333,6 +341,8 @@ impl Error {
             | Error::InvalidQueuePairTransition { .. }
             | Error::InvalidQueuePairAttributeMask { .. } => &"ibv_modify_qp",
             Error::QueryQueuePair(_) => &"ibv_query_qp",
+            Error::AttachFlow(_) => &"ibv_create_flow",
+            Error::DetachFlow(_) => &"ibv_destroy_flow",
             Error::CreateAddressHandle(_) => &"ibv_create_ah",
             Error::CreateSharedReceiveQueue(_) => &"ibv_create_srq",
             Error::ModifySharedReceiveQueue(_) => &"ibv_modify_srq",

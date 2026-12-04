@@ -167,8 +167,8 @@ impl ProtectionDomain {
     /// The transport is chosen at compile time by the marker `T` (for example
     /// `pd.create_qp::<Rc>(&send, &recv, 1)` for a reliable connection); the resulting queue-pair
     /// family only offers the operations that transport supports. The types without a marker
-    /// (raw packet, XRC, and driver-specific types other than EFA's SRD) are not usable through
-    /// the portable wrapper anyway; if that changes, they will get their own markers.
+    /// (XRC, and driver-specific types other than EFA's SRD) are not usable through the portable
+    /// wrapper anyway; if that changes, they will get their own markers.
     ///
     /// `send` and `recv` are the [`CompletionQueue`]s that completions for the send and receive
     /// queues are delivered to, respectively. They may refer to the same queue.

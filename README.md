@@ -61,8 +61,8 @@ fn main() -> ibverbs::Result<()> {
 
 Complete programs live in [`ibverbs/examples/`](ibverbs/examples/): a loopback transfer, an
 event-driven loop multiplexing queues over one completion channel, an `ibv_devinfo`-style device
-dump, doorbell batching, connection setup through the RDMA connection manager, and EFA SRD queue
-pairs.
+dump, doorbell batching, connection setup through the RDMA connection manager, EFA SRD queue
+pairs, and raw Ethernet frames.
 
 ## What is covered
 
@@ -89,6 +89,9 @@ pairs.
   `private_data` exchange for the common case, and a low-level, non-blocking `CmId` API for
   event loops.
 - AWS Elastic Fabric Adapter SRD queue pairs (`efa` feature).
+- Raw packet queue pairs, which send and receive whole Ethernet frames, with the flow rules that
+  steer packets to them (by MAC address, VLAN, IP address, and TCP or UDP port) and checksum
+  offload.
 
 Everything else stays reachable through `as_raw` on every wrapper and the raw bindings
 re-exported as `ibverbs::ffi`.
@@ -204,13 +207,13 @@ Any modern Linux kernel can attach a software RDMA device
 $ sudo rdma link add rxe0 type rxe netdev <netdev>
 ```
 
-The examples (except the EFA one, which needs EFA hardware) and the integration test suite run
-against it unchanged, given the SoftRoCE provider library from rdma-core 63.1 or newer: older ones
-drop a completion after a poll drains the queue (before 55), unlock the queue twice per drained
-poll (before 59), and mis-size gathered and inline-list sends (before 63.1). CI runs the whole
-data-path test suite (two-sided, one-sided, atomics, inline, UC/UD, and the connection manager)
-against a SoftRoCE device on every pull request and asserts on the transferred bytes; it builds
-the examples but does not run them.
+The examples (except the EFA and raw packet ones, which need their hardware) and the integration
+test suite run against it unchanged, given the SoftRoCE provider library from rdma-core 63.1 or
+newer: older ones drop a completion after a poll drains the queue (before 55), unlock the queue
+twice per drained poll (before 59), and mis-size gathered and inline-list sends (before 63.1). CI
+runs the whole data-path test suite (two-sided, one-sided, atomics, inline, UC/UD, and the
+connection manager) against a SoftRoCE device on every pull request and asserts on the
+transferred bytes; it builds the examples but does not run them.
 
 The tests that need a device are `#[ignore]`d. Run them the way CI does, one at a time (they
 share the device, and SoftRoCE drops completions when many queue pairs drive it at once), with

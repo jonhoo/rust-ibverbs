@@ -8,10 +8,13 @@ use crate::address::{AddressHandle, AddressHandleAttribute};
 use crate::completion::CompletionQueue;
 use crate::context::{Mtu, PortState, RcLimits};
 use crate::error::{Error, Result, destroyed, keep, nonnull};
+use crate::flow::Flows;
 use crate::mr::{AccessFlags, LocalMemorySlice, RemoteMemorySlice};
 use crate::pd::ProtectionDomain;
 use crate::srq::SharedReceiveQueue;
-use crate::transport::{Connected, Datagram, Rc, Reliable, Transport, Ud, sealed};
+use crate::transport::{
+    Connected, Datagram, Messaging, RawPacket, Rc, Reliable, Transport, Ud, sealed,
+};
 
 /// The state of a queue pair's state machine.
 ///
@@ -338,12 +341,16 @@ flags_newtype! {
 }
 
 /// The send operations a queue pair of `qp_type` is created with unless the builder says
-/// otherwise, on the transports this crate knows the set of: SEND on every transport, RDMA WRITE
-/// on the connected transports, and RDMA READ and the atomics on RC only, the atomics only when
-/// the device executes them (`atomics`): mlx5 refuses to create a queue pair that requests
-/// atomics on a device without. SRD asks its device instead (see `efa.rs`).
+/// otherwise, on the transports this crate knows the set of: SEND on every transport (alone on
+/// raw packet, where mlx5 refuses every other operation but TSO, and with an immediate too on the
+/// others), RDMA WRITE on the connected transports, and RDMA READ and the atomics on RC only, the
+/// atomics only when the device executes them (`atomics`): mlx5 refuses to create a queue pair
+/// that requests atomics on a device without. SRD asks its device instead (see `efa.rs`).
 pub(crate) fn default_send_ops(qp_type: ffi::ibv_qp_type, atomics: bool) -> SendOps {
     use ffi::ibv_qp_type as T;
+    if qp_type == T::IBV_QPT_RAW_PACKET {
+        return SendOps::SEND;
+    }
     let mut ops = SendOps::SEND | SendOps::SEND_WITH_IMM;
     if matches!(qp_type, T::IBV_QPT_RC | T::IBV_QPT_UC) {
         ops |= SendOps::RDMA_WRITE | SendOps::RDMA_WRITE_WITH_IMM;
@@ -408,27 +415,6 @@ impl<T: Transport> QueuePairBuilder<T> {
         send: CompletionQueue,
         recv: CompletionQueue,
     ) -> QueuePairBuilder<T> {
-        let reliable = T::TYPE == ffi::ibv_qp_type::IBV_QPT_RC;
-        let connected = reliable || T::TYPE == ffi::ibv_qp_type::IBV_QPT_UC;
-        let mut init = QueuePairAttribute::new();
-        init.set_state(QueuePairState::Init)
-            .set_pkey_index(0)
-            .set_port(port_num);
-        let mut rtr = QueuePairAttribute::new();
-        rtr.set_state(QueuePairState::ReadyToReceive);
-        let mut rts = QueuePairAttribute::new();
-        rts.set_state(QueuePairState::ReadyToSend).set_sq_psn(0);
-        if connected {
-            init.set_access_flags(AccessFlags::LOCAL_WRITE);
-        }
-        if reliable {
-            rtr.set_min_rnr_timer(RnrTimer::from_encoding(16));
-            // The values of rdma-core's examples (`rc_pingpong`), and the retry counts of a
-            // connection made through the connection manager.
-            rts.set_ack_timeout(AckTimeout::from_exponent(14))
-                .set_retry_count(7)
-                .set_rnr_retry(7);
-        }
         QueuePairBuilder {
             ctx: 0,
             pd,
@@ -447,14 +433,16 @@ impl<T: Transport> QueuePairBuilder<T> {
             send_ops: None,
 
             service_level: 0,
-            bring_up: BringUp { init, rtr, rts },
+            bring_up: BringUp::defaults(T::TYPE, port_num),
             srq: None,
             #[cfg(feature = "mlx5")]
             mlx5_no_scatter_to_cqe: false,
             _transport: std::marker::PhantomData,
         }
     }
+}
 
+impl<T: Messaging> QueuePairBuilder<T> {
     /// Set the service level of the new `QueuePair`.
     ///
     /// The service level (0–15) selects the virtual lane on InfiniBand, through the subnet
@@ -496,26 +484,6 @@ impl<T: Transport> QueuePairBuilder<T> {
         self
     }
 
-    /// Set the Shared Receive Queue (SRQ) associated with this QP.
-    ///
-    /// The shared receive queue must come from the builder's protection domain, or
-    /// [`build`](Self::build) fails: rxe checks the buffers of the receives it takes from the
-    /// queue against the queue pair's protection domain, so with another one every receive fails.
-    pub fn set_srq(&mut self, srq: &SharedReceiveQueue) -> &mut Self {
-        self.srq = Some(srq.clone());
-        self
-    }
-
-    /// Set the opaque user-data value for the new `QueuePair` (its `qp_context`), an integer like
-    /// the one [`CompletionQueueBuilder::set_user_data`](crate::CompletionQueueBuilder::set_user_data)
-    /// takes.
-    ///
-    /// Defaults to 0.
-    pub fn set_user_data(&mut self, ctx: u64) -> &mut Self {
-        self.ctx = ctx;
-        self
-    }
-
     /// Set the packet sequence number (PSN) the send queue starts at.
     ///
     /// The peer's receive queue must expect the same number. [`endpoint`] carries it, and
@@ -535,6 +503,28 @@ impl<T: Transport> QueuePairBuilder<T> {
     /// [`handshake`]: PreparedQueuePair::handshake
     pub fn set_sq_psn(&mut self, psn: u32) -> &mut Self {
         self.bring_up.rts.set_sq_psn(psn);
+        self
+    }
+}
+
+impl<T: Transport> QueuePairBuilder<T> {
+    /// Set the Shared Receive Queue (SRQ) associated with this QP.
+    ///
+    /// The shared receive queue must come from the builder's protection domain, or
+    /// [`build`](Self::build) fails: rxe checks the buffers of the receives it takes from the
+    /// queue against the queue pair's protection domain, so with another one every receive fails.
+    pub fn set_srq(&mut self, srq: &SharedReceiveQueue) -> &mut Self {
+        self.srq = Some(srq.clone());
+        self
+    }
+
+    /// Set the opaque user-data value for the new `QueuePair` (its `qp_context`), an integer like
+    /// the one [`CompletionQueueBuilder::set_user_data`](crate::CompletionQueueBuilder::set_user_data)
+    /// takes.
+    ///
+    /// Defaults to 0.
+    pub fn set_user_data(&mut self, ctx: u64) -> &mut Self {
+        self.ctx = ctx;
         self
     }
 
@@ -625,11 +615,11 @@ impl<T: Transport> QueuePairBuilder<T> {
     }
 
     /// The send operations the queue pair will be created with: the set given to
-    /// [`set_send_ops`](Self::set_send_ops), or else the transport's default — SEND (with and
-    /// without an immediate) everywhere, plus RDMA WRITE on RC and UC, RDMA READ on RC, and the
-    /// atomics on RC where the device executes them (its `atomic_cap` is not `IBV_ATOMIC_NONE`).
-    /// On SRD, RDMA WRITE and RDMA READ are part of the default exactly when the EFA device has
-    /// them. Start from it to add an operation:
+    /// [`set_send_ops`](Self::set_send_ops), or else the transport's default — SEND everywhere
+    /// (with and without an immediate, except on raw packet, which has none), plus RDMA WRITE on
+    /// RC and UC, RDMA READ on RC, and the atomics on RC where the device executes them (its
+    /// `atomic_cap` is not `IBV_ATOMIC_NONE`). On SRD, RDMA WRITE and RDMA READ are part of the
+    /// default exactly when the EFA device has them. Start from it to add an operation:
     /// `let ops = builder.send_ops()? | SendOps::SEND_WITH_INV;`.
     ///
     /// # Errors
@@ -669,7 +659,10 @@ impl<T: Transport> QueuePairBuilder<T> {
         //   IBV_PORT_ARMED or IBV_PORT_ACTIVE. For other states of the port, the value of the GID
         //   table is indeterminate.
         //
-        if !matches!(port_attr.state(), PortState::Active | PortState::Armed) {
+        // A raw packet queue pair reads no GID and routes nothing, so it is built on a port in
+        // any state, and carries traffic once the link is up.
+        let raw_packet = T::TYPE == ffi::ibv_qp_type::IBV_QPT_RAW_PACKET;
+        if !raw_packet && !matches!(port_attr.state(), PortState::Active | PortState::Armed) {
             return Err(Error::PortNotActive(self.port_num));
         }
         let rc_limits = self.rc_limits()?;
@@ -777,7 +770,8 @@ impl<T: Transport> QueuePairBuilder<T> {
     ///
     ///  - [`QueryPort`](Error::QueryPort): querying the builder's port failed (`ibv_query_port`).
     ///  - [`PortNotActive`](Error::PortNotActive): the port is not in the `ACTIVE` or `ARMED`
-    ///    state, so its GID table and routing are unusable.
+    ///    state, so its GID table and routing are unusable. A raw packet queue pair uses neither,
+    ///    and is built on a port in any state.
     ///  - [`QueryDevice`](Error::QueryDevice): querying the device's RDMA read and atomic limits,
     ///    which a reliable connection defaults to, failed (`ibv_query_device`).
     ///  - [`CreateQueuePair`](Error::CreateQueuePair): a completion queue belongs to another
@@ -786,11 +780,11 @@ impl<T: Transport> QueuePairBuilder<T> {
     ///    or `CompletionQueue`, or an invalid value in `max_send_wr`, `max_recv_wr`, or
     ///    `max_inline_data`; `ENOMEM` when out of resources; `ENOSYS` when the device does not
     ///    support this Transport Service Type; `EPERM` without enough permissions to create a QP
-    ///    with this Transport Service Type).
-    ///  - [`Unsupported`](Error::Unsupported): the provider declined the requested send
-    ///    operations (`EOPNOTSUPP`; on EFA, RDMA READ or WRITE on a device without them), or
-    ///    created the queue pair without the extended work-request interface this crate posts
-    ///    through (`ibv_qp_to_qp_ex` returned no handle).
+    ///    with this Transport Service Type, as for a raw packet one without `CAP_NET_RAW`).
+    ///  - [`Unsupported`](Error::Unsupported): the provider declined the transport or the
+    ///    requested send operations (`EOPNOTSUPP`; on EFA, RDMA READ or WRITE on a device without
+    ///    them), or created the queue pair without the extended work-request interface this crate
+    ///    posts through (`ibv_qp_to_qp_ex` returned no handle).
     pub fn build(&self) -> Result<PreparedQueuePair<T>> {
         T::create(self)
     }
@@ -861,7 +855,6 @@ impl<T: Transport> QueuePairBuilder<T> {
         PreparedQueuePair {
             lid: resolved.lid,
             roce: resolved.roce,
-            port_num: self.port_num,
             qp: QueuePair {
                 pd: self.pd.clone(),
                 _srq: if attr.srq.is_null() {
@@ -877,6 +870,8 @@ impl<T: Transport> QueuePairBuilder<T> {
                 // the work request has no room left for an inline segment (`max_send_sge` 0).
                 max_inline_data: self.max_inline_data.min(attr.cap.max_inline_data),
                 max_send_sge: self.max_send_sge,
+                port_num: self.port_num,
+                flows: Flows::default(),
                 _transport: std::marker::PhantomData,
             },
             gid_index: self.gid_index,
@@ -920,13 +915,14 @@ impl<T: Connected> QueuePairBuilder<T> {
 
 impl<T: Transport + sealed::Legacy> QueuePairBuilder<T> {
     /// Create a new [`PreparedQueuePair`] from this builder template with the legacy
-    /// `ibv_create_qp`, for providers without the extended queue-pair verbs (`irdma`).
+    /// `ibv_create_qp`, for providers without the extended queue-pair verbs (`irdma`, and `mlx4`
+    /// for raw packet).
     ///
     /// Send on it with [`post_send`](QueuePair::post_send). It has no extended work-request
     /// interface: [`as_raw_ex`](QueuePair::as_raw_ex) returns null and
     /// [`start_send`](QueuePair::start_send) panics. The send operations of
-    /// [`set_send_ops`](Self::set_send_ops) are ignored. It exists on RC, UC, and UD; an SRD queue
-    /// pair comes only from EFA's own verb.
+    /// [`set_send_ops`](Self::set_send_ops) are ignored. It exists on RC, UC, UD, and raw packet;
+    /// an SRD queue pair comes only from EFA's own verb.
     ///
     /// # Errors
     ///
@@ -1103,8 +1099,8 @@ impl<T: Reliable> QueuePairBuilder<T> {
 ///
 /// For a runnable version of this exchange (self-connected, so it fits one process), see
 /// `examples/loopback.rs`; `examples/rdmacm_connect.rs` shows the same bring-up driven by the
-/// connection manager instead. Datagram transports (UD and SRD) are connectionless and are
-/// brought up with `activate` instead of `handshake`.
+/// connection manager instead. Datagram transports (UD and SRD) and raw packet are connectionless
+/// and are brought up with `activate` instead of `handshake`.
 #[must_use = "a prepared queue pair is destroyed when dropped; connect it with `handshake` or `activate`"]
 pub struct PreparedQueuePair<T: Transport> {
     qp: QueuePair<T>,
@@ -1112,8 +1108,6 @@ pub struct PreparedQueuePair<T: Transport> {
     lid: u16,
     /// whether the port's link layer is Ethernet (RoCE), which routes every packet by GID
     roce: bool,
-    /// the device port this queue pair is associated with (numbered from 1)
-    port_num: u8,
     // carried from builder
     gid_index: Option<u32>,
     /// traffic class set in Global Routing Headers, only used if `gid_index` is set.
@@ -1133,6 +1127,40 @@ struct BringUp {
     init: QueuePairAttribute,
     rtr: QueuePairAttribute,
     rts: QueuePairAttribute,
+}
+
+impl BringUp {
+    /// The attributes a queue pair of `qp_type` on port `port_num` starts from, before any
+    /// setter. A raw packet queue pair takes its port and nothing else: it has no partition key,
+    /// packet sequence number, or access flags, and the kernel refuses a transition that names
+    /// one.
+    fn defaults(qp_type: ffi::ibv_qp_type, port_num: u8) -> BringUp {
+        use ffi::ibv_qp_type as T;
+        let reliable = qp_type == T::IBV_QPT_RC;
+        let connected = reliable || qp_type == T::IBV_QPT_UC;
+        let mut init = QueuePairAttribute::new();
+        init.set_state(QueuePairState::Init).set_port(port_num);
+        let mut rtr = QueuePairAttribute::new();
+        rtr.set_state(QueuePairState::ReadyToReceive);
+        let mut rts = QueuePairAttribute::new();
+        rts.set_state(QueuePairState::ReadyToSend);
+        if qp_type != T::IBV_QPT_RAW_PACKET {
+            init.set_pkey_index(0);
+            rts.set_sq_psn(0);
+        }
+        if connected {
+            init.set_access_flags(AccessFlags::LOCAL_WRITE);
+        }
+        if reliable {
+            rtr.set_min_rnr_timer(RnrTimer::from_encoding(16));
+            // The values of rdma-core's examples (`rc_pingpong`), and the retry counts of a
+            // connection made through the connection manager.
+            rts.set_ack_timeout(AckTimeout::from_exponent(14))
+                .set_retry_count(7)
+                .set_rnr_retry(7);
+        }
+        BringUp { init, rtr, rts }
+    }
 }
 
 /// The largest queue pair number and packet sequence number: both are 24-bit fields, and the
@@ -1234,7 +1262,9 @@ impl<T: Transport> PreparedQueuePair<T> {
     pub fn into_queue_pair(self) -> QueuePair<T> {
         self.qp
     }
+}
 
+impl<T: Messaging> PreparedQueuePair<T> {
     /// Get the network endpoint for this `QueuePair`.
     ///
     /// This endpoint will need to be communicated to the `QueuePair` on the remote end. On RoCE,
@@ -1252,7 +1282,12 @@ impl<T: Transport> PreparedQueuePair<T> {
     ///    (`ibv_query_gid`), or that entry of the GID table is empty (`ENODATA`).
     pub fn endpoint(&self) -> Result<QueuePairEndpoint> {
         let gid = if let Some(gid_index) = self.gid_index {
-            Some(self.qp.pd.context().query_gid(self.port_num, gid_index)?)
+            Some(
+                self.qp
+                    .pd
+                    .context()
+                    .query_gid(self.qp.port_num, gid_index)?,
+            )
         } else {
             None
         };
@@ -1326,6 +1361,28 @@ impl<T: Datagram> PreparedQueuePair<T> {
     }
 }
 
+impl PreparedQueuePair<RawPacket> {
+    /// Activate this raw packet queue pair: it has no peer and no key, so it is transitioned
+    /// `INIT -> RTR -> RTS` on its port with nothing else to configure.
+    ///
+    /// The queue pair can send from then on. It receives once receives are posted
+    /// ([`QueuePair::post_recv`]) and a flow rule steers packets to it
+    /// ([`QueuePair::attach_flow`]); a packet that matches a rule while no receive is posted is
+    /// dropped, so post the receives first.
+    ///
+    /// # Errors
+    ///
+    ///  - The errors of [`QueuePair::modify`], when a state transition fails.
+    pub fn activate(self) -> Result<QueuePair<RawPacket>> {
+        let BringUp { init, rtr, rts } = self.bring_up;
+        let mut qp = self.qp;
+        qp.modify(&init)?;
+        qp.modify(&rtr)?;
+        qp.modify(&rts)?;
+        Ok(qp)
+    }
+}
+
 impl<T: Connected> PreparedQueuePair<T> {
     /// The attributes [`handshake`](Self::handshake) applies to reach `INIT`: the queue pair's
     /// port, partition-key index 0, and the builder's access flags.
@@ -1365,7 +1422,7 @@ impl<T: Connected> PreparedQueuePair<T> {
                 ),
             )));
         }
-        let mut path = AddressHandleAttribute::new(self.port_num);
+        let mut path = AddressHandleAttribute::new(self.qp.port_num);
         path.set_dest_lid(remote.lid)
             .set_service_level(self.service_level);
         if let Some(gid) = remote.gid {
@@ -1634,11 +1691,12 @@ impl<'a> InlineSlice<'a> {
 ///
 /// Build one with the constructor for its operation (`send`, `write`, `read`, the atomics, and
 /// `send_to` on UD; which exist depends on the transport `T`), chain the modifiers
-/// ([`signaled`](Self::signaled), [`imm`](Self::imm), `solicited`, and on RC `fenced`), and post a
-/// slice of them with [`QueuePair::post_send`]. Like [`RecvRequest`], requests are posted from a
-/// caller-owned slice and linked in place, so posting allocates nothing, and a request is plain
-/// data until it is posted, so it can be copied. SRD (behind the `efa` feature) has no
-/// constructor: an SRD queue pair sends through a batch ([`QueuePair::start_send`]).
+/// ([`signaled`](Self::signaled), [`imm`](Self::imm), `solicited`, on RC `fenced`, and on raw
+/// packet `checksummed`), and post a slice of them with [`QueuePair::post_send`]. Like
+/// [`RecvRequest`], requests are posted from a caller-owned slice and linked in place, so posting
+/// allocates nothing, and a request is plain data until it is posted, so it can be copied. SRD
+/// (behind the `efa` feature) has no constructor: an SRD queue pair sends through a batch
+/// ([`QueuePair::start_send`]).
 ///
 /// # Borrow-checked guarantees
 ///
@@ -1760,22 +1818,6 @@ impl<'a, T: Transport> SendRequest<'a, T> {
         self
     }
 
-    /// Attach a 32-bit immediate (host byte order) to the SEND or RDMA WRITE this request posts,
-    /// as [`SendOp::imm`] does. Ignored by the operations that cannot carry one (RDMA READ and the
-    /// atomics).
-    #[inline]
-    pub fn imm(mut self, imm: u32) -> Self {
-        use ffi::ibv_wr_opcode as O;
-        self.wr.opcode = match self.wr.opcode {
-            O::IBV_WR_SEND | O::IBV_WR_SEND_WITH_IMM => O::IBV_WR_SEND_WITH_IMM,
-            O::IBV_WR_RDMA_WRITE | O::IBV_WR_RDMA_WRITE_WITH_IMM => O::IBV_WR_RDMA_WRITE_WITH_IMM,
-            _ => return self,
-        };
-        // Network byte order, as `ibv_post_send(3)` documents.
-        self.wr.__bindgen_anon_1.imm_data = imm.to_be();
-        self
-    }
-
     /// Set the solicited flag; the transports that allow it expose this as `solicited`.
     #[inline]
     fn solicit(mut self) -> Self {
@@ -1828,8 +1870,28 @@ impl<'a, T: Transport> SendRequest<'a, T> {
     }
 }
 
-impl<'a, T: Connected> SendRequest<'a, T> {
-    /// A SEND of the registered memory in `local`.
+impl<T: Messaging> SendRequest<'_, T> {
+    /// Attach a 32-bit immediate (host byte order) to the SEND or RDMA WRITE this request posts,
+    /// as [`SendOp::imm`] does. Ignored by the operations that cannot carry one (RDMA READ and the
+    /// atomics).
+    #[inline]
+    pub fn imm(mut self, imm: u32) -> Self {
+        use ffi::ibv_wr_opcode as O;
+        self.wr.opcode = match self.wr.opcode {
+            O::IBV_WR_SEND | O::IBV_WR_SEND_WITH_IMM => O::IBV_WR_SEND_WITH_IMM,
+            O::IBV_WR_RDMA_WRITE | O::IBV_WR_RDMA_WRITE_WITH_IMM => O::IBV_WR_RDMA_WRITE_WITH_IMM,
+            _ => return self,
+        };
+        // Network byte order, as `ibv_post_send(3)` documents.
+        self.wr.__bindgen_anon_1.imm_data = imm.to_be();
+        self
+    }
+}
+
+// On the connected transports and raw packet, whose requests name no destination.
+impl<'a, T: Transport + sealed::Unaddressed> SendRequest<'a, T> {
+    /// A SEND of the registered memory in `local`: on a raw packet queue pair, one Ethernet
+    /// frame, from its destination MAC address on.
     #[inline]
     pub fn send(wr_id: u64, local: &'a [LocalMemorySlice]) -> Self {
         Self::local(wr_id, ffi::ibv_wr_opcode::IBV_WR_SEND, local)
@@ -1843,7 +1905,9 @@ impl<'a, T: Connected> SendRequest<'a, T> {
     pub fn send_inline(wr_id: u64, data: &'a [InlineSlice<'a>]) -> Self {
         Self::inline(wr_id, ffi::ibv_wr_opcode::IBV_WR_SEND, data)
     }
+}
 
+impl<'a, T: Connected> SendRequest<'a, T> {
     /// An RDMA WRITE of the registered memory in `local` into `remote`.
     #[inline]
     pub fn write(wr_id: u64, local: &'a [LocalMemorySlice], remote: RemoteMemorySlice) -> Self {
@@ -2012,6 +2076,16 @@ impl<'a> SendRequest<'a, Ud> {
     }
 }
 
+impl SendRequest<'_, RawPacket> {
+    /// Have the device fill in the frame's IPv4 and TCP or UDP checksums (`IBV_SEND_IP_CSUM`), as
+    /// [`SendOp::checksummed`] does.
+    #[inline]
+    pub fn checksummed(mut self) -> Self {
+        self.wr.send_flags |= ffi::ibv_send_flags::IBV_SEND_IP_CSUM.0;
+        self
+    }
+}
+
 /// A batch of send work requests being built on a [`QueuePair`]'s send queue.
 ///
 /// Created by [`QueuePair::start_send`]. Each work request starts at [`op`](Self::op) (on a
@@ -2094,7 +2168,8 @@ pub struct SendBatch<'qp, T: Transport> {
     _qp: std::marker::PhantomData<&'qp QueuePair<T>>,
 }
 
-impl<'qp, T: Connected> SendBatch<'qp, T> {
+// On the connected transports and raw packet, whose requests name no destination.
+impl<'qp, T: Transport + sealed::Unaddressed> SendBatch<'qp, T> {
     /// Begin one work request on the batch.
     ///
     /// The returned [`SendOp`] carries the request until an opcode method posts it: chain the
@@ -2187,15 +2262,16 @@ impl<T: Transport> Drop for SendBatch<'_, T> {
 }
 
 /// One work request being configured and posted on a [`SendBatch`]. Created by
-/// [`SendBatch::op`] on the connected transports, and by [`SendBatch::to`], which also addresses
-/// it, on the datagram ones.
+/// [`SendBatch::op`] on the connected transports and raw packet, and by [`SendBatch::to`], which
+/// also addresses it, on the datagram ones.
 ///
 /// Chain the modifiers ([`signaled`](Self::signaled), [`imm`](Self::imm), except on SRD
-/// [`solicited`](Self::solicited), and on RC [`fenced`](Self::fenced)) and finish with an opcode
-/// method (`send`, `write`, ...), which posts the request immediately. The opcodes exist only on
-/// the transports that support them (see [`Transport`]): UD supports SEND, and SRD (behind the
-/// `efa` feature) RDMA WRITE (from registered memory) and READ as well. `send` and the connected
-/// transports' `write` take any [`Payload`].
+/// [`solicited`](Self::solicited), and on RC [`fenced`](Self::fenced); raw packet has
+/// [`checksummed`](Self::checksummed) in place of `imm` and `solicited`) and finish with an
+/// opcode method (`send`, `write`, ...), which posts the request immediately. The opcodes exist
+/// only on the transports that support them (see [`Transport`]): UD and raw packet support SEND,
+/// and SRD (behind the `efa` feature) RDMA WRITE (from registered memory) and READ as well.
+/// `send` and the connected transports' `write` take any [`Payload`].
 #[must_use = "a send operation posts nothing until an opcode method (`send`, `write`, ...) is called"]
 pub struct SendOp<'b, 'qp, T: Transport> {
     batch: &'b mut SendBatch<'qp, T>,
@@ -2222,7 +2298,8 @@ impl<T: Transport> SendOp<'_, '_, T> {
         self
     }
 
-    /// Post a SEND of `payload`, with the immediate set by [`imm`](Self::imm) if any.
+    /// Post a SEND of `payload`, with the immediate set by [`imm`](Self::imm) if any. On a raw
+    /// packet queue pair the payload is one Ethernet frame.
     ///
     /// Registered memory converts implicitly (`send(id, &[mr.slice(..)])`); inline data is spelled
     /// out (`send(id, Payload::Inline(b"ping"))`). See [`Payload`] for the lifetime and capacity
@@ -2242,18 +2319,6 @@ impl<T: Transport> SendOp<'_, '_, T> {
     #[inline]
     fn solicit(mut self) -> Self {
         self.flags |= ffi::ibv_send_flags::IBV_SEND_SOLICITED.0;
-        self
-    }
-
-    /// Attach a 32-bit immediate (host byte order) to the SEND or RDMA WRITE this request posts.
-    ///
-    /// The receiver reads it from the work completion ([`WorkCompletion::imm_data`](crate::WorkCompletion::imm_data)). An RDMA
-    /// WRITE with an immediate consumes a receive on the remote side, like a SEND does, which is
-    /// how the writer signals the write's arrival. Ignored by the operations that cannot carry one
-    /// (RDMA READ and the atomics).
-    #[inline]
-    pub fn imm(mut self, imm: u32) -> Self {
-        self.imm = Some(imm);
         self
     }
 
@@ -2368,6 +2433,34 @@ impl<T: Transport> SendOp<'_, '_, T> {
     #[inline]
     pub(crate) fn read_op(remote: RemoteMemorySlice) -> impl FnOnce(*mut ffi::ibv_qp_ex) + use<T> {
         move |q| unsafe { (*q).wr_rdma_read.unwrap()(q, remote.rkey, remote.addr) }
+    }
+}
+
+impl<T: Messaging> SendOp<'_, '_, T> {
+    /// Attach a 32-bit immediate (host byte order) to the SEND or RDMA WRITE this request posts.
+    ///
+    /// The receiver reads it from the work completion ([`WorkCompletion::imm_data`](crate::WorkCompletion::imm_data)). An RDMA
+    /// WRITE with an immediate consumes a receive on the remote side, like a SEND does, which is
+    /// how the writer signals the write's arrival. Ignored by the operations that cannot carry one
+    /// (RDMA READ and the atomics).
+    #[inline]
+    pub fn imm(mut self, imm: u32) -> Self {
+        self.imm = Some(imm);
+        self
+    }
+}
+
+impl SendOp<'_, '_, RawPacket> {
+    /// Have the device fill in the frame's IPv4 header checksum and its TCP or UDP checksum
+    /// (`IBV_SEND_IP_CSUM`), so that a frame can be sent without the CPU reading its payload.
+    ///
+    /// The device must offer the offload (`IBV_DEVICE_RAW_IP_CSUM` in the `device_cap_flags` of
+    /// [`Context::query_device`](crate::Context::query_device)). On an mlx5 device without it, the
+    /// request is refused and the batch fails at [`submit`](SendBatch::submit).
+    #[inline]
+    pub fn checksummed(mut self) -> Self {
+        self.flags |= ffi::ibv_send_flags::IBV_SEND_IP_CSUM.0;
+        self
     }
 }
 
@@ -3121,7 +3214,7 @@ fn qp_transition_masks(
 }
 
 /// A fully initialized and ready `QueuePair`. Created by the connected transports'
-/// [`handshake`](PreparedQueuePair::handshake) / the datagram transports' `activate` (or
+/// [`handshake`](PreparedQueuePair::handshake) / the other transports' `activate` (or
 /// [`into_queue_pair`](PreparedQueuePair::into_queue_pair) for manual bring-up).
 ///
 /// The transport marker `T` (see [`Transport`]) selects which operations the queue pair supports
@@ -3151,6 +3244,11 @@ pub struct QueuePair<T: Transport = Rc> {
     // The scatter/gather entries per send work request the builder asked for, which every
     // provider sizes its work requests to hold and the send path enforces (`SendOp::build`).
     max_send_sge: u32,
+    // The device port the builder was created for (numbered from 1).
+    pub(crate) port_num: u8,
+    // The flow rules attached to the queue pair (raw packet only), which are destroyed before it:
+    // the kernel refuses to destroy a queue pair that a rule still steers to.
+    pub(crate) flows: Flows,
     _transport: std::marker::PhantomData<T>,
 }
 
@@ -3316,10 +3414,12 @@ impl<T: Transport> QueuePair<T> {
     /// posting allocates nothing. Each request is consumed in order as incoming messages arrive.
     ///
     /// On a UD queue pair the 40-byte GRH of an incoming message is placed at the front of the
-    /// scatter buffers, so the payload starts at offset 40. If the queue pair uses a shared receive
-    /// queue, post to the [`SharedReceiveQueue`] instead; its own receive queue is unused. On EFA,
-    /// give every receive at least one scatter/gather entry: one without is accepted but lost,
-    /// and keeps its slot in the receive queue.
+    /// scatter buffers, so the payload starts at offset 40. On a raw packet queue pair each
+    /// receive takes one Ethernet frame, from its destination MAC address on, of the packets its
+    /// flow rules match ([`attach_flow`](QueuePair::attach_flow)). If the queue pair uses a shared
+    /// receive queue, post to the [`SharedReceiveQueue`] instead; its own receive queue is unused.
+    /// On EFA, give every receive at least one scatter/gather entry: one without is accepted but
+    /// lost, and keeps its slot in the receive queue.
     ///
     /// Takes `&self`: the provider serializes posts to the receive queue, so several threads may
     /// post at once. To post receives while a send batch is open, [`split`](Self::split) the
@@ -3612,16 +3712,22 @@ fn no_extended_send_interface() -> ! {
 
 impl<T: Transport> Drop for QueuePair<T> {
     fn drop(&mut self) {
+        let keep_parents = || {
+            keep(&self.pd);
+            keep(&self._srq);
+            keep(&self._send_cq);
+            keep(&self._recv_cq);
+        };
+        // A flow rule that could not be destroyed still steers to the queue pair, which then
+        // cannot be destroyed either.
+        if !destroyed("ibv_destroy_flow", self.flows.destroy_all(), keep_parents) {
+            return;
+        }
         // ibv_destroy_qp() fails if the QP is attached to a multicast group (through `as_raw`).
         destroyed(
             "ibv_destroy_qp",
             unsafe { ffi::ibv_destroy_qp(self.qp) },
-            || {
-                keep(&self.pd);
-                keep(&self._srq);
-                keep(&self._send_cq);
-                keep(&self._recv_cq);
-            },
+            keep_parents,
         );
     }
 }
@@ -3666,6 +3772,26 @@ mod test_send_request {
         fn plain<T: Copy + Send + Sync>() {}
         plain::<SendRequest<'_, Rc>>();
         plain::<SendRequest<'_, Ud>>();
+        plain::<SendRequest<'_, RawPacket>>();
+    }
+
+    #[test]
+    fn a_raw_packet_request_is_a_send_of_one_frame() {
+        let frame = sges(&[60]);
+        let send = SendRequest::<RawPacket>::send(1, &frame)
+            .signaled()
+            .checksummed();
+        assert_eq!(send.wr.opcode, O::IBV_WR_SEND);
+        assert_eq!(send.wr.sg_list.cast_const(), frame.as_ptr().cast());
+        let expected =
+            ffi::ibv_send_flags::IBV_SEND_SIGNALED.0 | ffi::ibv_send_flags::IBV_SEND_IP_CSUM.0;
+        assert_eq!(send.wr.send_flags, expected);
+
+        let bytes = [0u8; 60];
+        let data = [InlineSlice::new(&bytes)];
+        let inline = SendRequest::<RawPacket>::send_inline(2, &data);
+        assert_eq!(inline.wr.opcode, O::IBV_WR_SEND);
+        assert_eq!(inline.wr.send_flags, ffi::ibv_send_flags::IBV_SEND_INLINE.0);
     }
 
     #[test]
@@ -4088,6 +4214,33 @@ mod test_recv_link {
         assert_eq!(spy.last_inline_list_len, 0);
         assert!(spy.last_inline_list_ptr.is_null());
     }
+
+    // A raw packet batch begins its requests at `op`, as a connected one does, and `checksummed`
+    // sets the flag before the opcode builder runs, which is where the provider reads it.
+    #[test]
+    fn raw_packet_send_op_posts_a_checksummed_frame() {
+        let mut spy = SpyQpEx::new();
+        let mut batch = SendBatch::<RawPacket> {
+            qpx: (&raw mut spy).cast::<ffi::ibv_qp_ex>(),
+            max_inline_data: 64,
+            max_send_sge: 1,
+            _qp: std::marker::PhantomData,
+        };
+
+        let frame = [0u8; 60];
+        batch
+            .op()
+            .signaled()
+            .checksummed()
+            .send(9, Payload::Inline(&frame));
+        assert_eq!(spy.qp_ex.wr_id, 9);
+        let expected = ffi::ibv_send_flags::IBV_SEND_SIGNALED.0
+            | ffi::ibv_send_flags::IBV_SEND_IP_CSUM.0
+            | ffi::ibv_send_flags::IBV_SEND_INLINE.0;
+        assert_eq!(spy.qp_ex.wr_flags, expected);
+        assert_eq!(spy.last_inline_ptr.cast_const(), frame.as_ptr().cast());
+        assert_eq!(spy.last_inline_len, 60);
+    }
 }
 
 #[cfg(test)]
@@ -4112,6 +4265,18 @@ mod test_default_send_ops {
                 default_send_ops(qp_type, false)
             );
             assert_eq!(default_send_ops(qp_type, true) & atomics, SendOps::empty());
+        }
+    }
+
+    /// A raw packet queue pair sends frames and nothing else: mlx5 refuses to create one that
+    /// asks for another operation, an immediate included.
+    #[test]
+    fn raw_packet_has_send_alone() {
+        for atomics in [false, true] {
+            assert_eq!(
+                default_send_ops(T::IBV_QPT_RAW_PACKET, atomics),
+                SendOps::SEND
+            );
         }
     }
 }
@@ -4546,5 +4711,26 @@ mod test_kernel_table {
             }
         }
         assert!(diffs.is_empty(), "{}", diffs.join("\n"));
+    }
+
+    /// What a raw packet queue pair's `activate` applies is what the kernel takes at each step:
+    /// the port at `INIT`, and nothing but the state after it.
+    #[test]
+    fn raw_packet_bring_up_against_the_kernel() {
+        let BringUp { init, rtr, rts } = BringUp::defaults(T::IBV_QPT_RAW_PACKET, 2);
+        assert_eq!(init.port(), 2);
+        for (attr, cur, next) in [
+            (init, S::IBV_QPS_RESET, S::IBV_QPS_INIT),
+            (rtr, S::IBV_QPS_INIT, S::IBV_QPS_RTR),
+            (rts, S::IBV_QPS_RTR, S::IBV_QPS_RTS),
+        ] {
+            let (must, may) = kernel(T::IBV_QPT_RAW_PACKET, cur, next).unwrap();
+            let mask = attr.mask.0;
+            assert_eq!(attr.attr.qp_state, next);
+            assert_eq!((mask & must, mask & !may), (must, 0), "{cur:?}->{next:?}");
+        }
+        // The transports with a partition key and sequence numbers still name theirs.
+        let BringUp { init, rts, .. } = BringUp::defaults(T::IBV_QPT_UD, 1);
+        assert_eq!((init.mask.0 & PKEY, rts.mask.0 & SQ_PSN), (PKEY, SQ_PSN));
     }
 }
