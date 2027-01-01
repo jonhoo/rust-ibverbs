@@ -34,7 +34,7 @@ jobs:
       - name: Configure CI host
         run: ./configure-ci.sh
       - name: Install ${{ matrix.toolchain }}
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # branch=master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # branch=master
         with:
           toolchain: ${{ matrix.toolchain }}
       - name: cargo generate-lockfile
@@ -67,7 +67,7 @@ jobs:
           rm .cargo/config.toml
           sudo rm -rf /usr/include/infiniband /usr/include/rdma
       - name: Install stable
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # branch=master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # branch=master
         with:
           toolchain: stable
       - name: cargo build --all-features --all-targets
@@ -145,7 +145,7 @@ jobs:
           # Through the in-place build, so this also proves its rxe provider finds the device.
           "$GITHUB_WORKSPACE"/rdma-core-build/bin/ibv_devices
       - name: Install stable
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # branch=master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # branch=master
         with:
           toolchain: stable
       - name: cargo generate-lockfile
@@ -197,7 +197,7 @@ jobs:
       - name: Configure CI host
         run: ./configure-ci.sh
       - name: Install nightly
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # branch=master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # branch=master
         with:
           toolchain: nightly
           components: miri, rust-src
@@ -235,11 +235,11 @@ jobs:
       - name: Configure CI host
         run: ./configure-ci.sh --vendored-libs
       - name: Install stable
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # branch=master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # branch=master
         with:
           toolchain: stable
       - name: Install nightly for -Zminimal-versions
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # branch=master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # branch=master
         with:
           toolchain: nightly
       - name: rustup default stable
@@ -279,7 +279,7 @@ jobs:
       - name: Configure CI host
         run: ./configure-ci.sh --vendored-libs
       - name: Install stable
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # branch=master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # branch=master
         with:
           toolchain: stable
           components: llvm-tools-preview
